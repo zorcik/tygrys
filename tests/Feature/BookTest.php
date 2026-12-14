@@ -1,8 +1,10 @@
 <?php
 
+use App\Mail\KsiazkiFetchNotification;
 use App\Models\Book;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Inertia\Testing\AssertableInertia as Assert;
 
 uses(RefreshDatabase::class);
@@ -118,6 +120,7 @@ XML;
 test('books:fetch-ksiazki adds new books from ksiazki.pl JSON-LD with details, cover, and addition date', function () {
     $this->travelTo('2026-12-14 14:00:00');
     Http::preventStrayRequests();
+    Mail::fake();
 
     $listUrl = 'https://ksiazki.pl/2-strona-glowna?q=Serie-%C5%BB%C3%B3%C5%82ty+Tygrys&order=product.date_add.desc';
     $productUrl = 'https://ksiazki.pl/ii-wojna-swiatowa/25549-tak-zginal-orp-orkan-9788311189898.html';
@@ -218,6 +221,17 @@ HTML;
         $book = Book::where('title', 'Tak zginął ORP "Orkan"')->first();
         expect($book->description)->toContain('jeden z niszczycieli okresu II wojny światowej')
             ->and(file_exists($expectedImageFile))->toBeTrue();
+
+        Mail::assertSent(KsiazkiFetchNotification::class, function (KsiazkiFetchNotification $mail) {
+            $mail->assertSeeInText('Tak zginął ORP "Orkan"');
+            $mail->assertSeeInText('Zbigniew Damski');
+
+            return $mail->hasTo('zort@zort.eu')
+                && $mail->mailer === 'sendmail'
+                && count($mail->addedBooks) === 1
+                && $mail->addedBooks[0]->title === 'Tak zginął ORP "Orkan"'
+                && $mail->errorMessage === null;
+        });
     } finally {
         if (file_exists($expectedImageFile)) {
             @unlink($expectedImageFile);
@@ -227,6 +241,7 @@ HTML;
 
 test('books:fetch-ksiazki skips books already in database without fetching product details', function () {
     Http::preventStrayRequests();
+    Mail::fake();
 
     Book::factory()->create([
         'title' => 'Tak zginął ORP „Orkan”',
@@ -261,10 +276,12 @@ HTML;
 
     expect(Book::count())->toBe(1);
     Http::assertNotSent(fn ($request) => $request->url() === $productUrl);
+    Mail::assertNothingSent();
 });
 
 test('books:fetch-ksiazki fails gracefully when ksiazki.pl returns HTTP error', function () {
     Http::preventStrayRequests();
+    Mail::fake();
 
     $listUrl = 'https://ksiazki.pl/2-strona-glowna?q=Serie-%C5%BB%C3%B3%C5%82ty+Tygrys&order=product.date_add.desc';
 
@@ -277,10 +294,18 @@ test('books:fetch-ksiazki fails gracefully when ksiazki.pl returns HTTP error', 
         ->assertFailed();
 
     expect(Book::count())->toBe(0);
+    Mail::assertSent(KsiazkiFetchNotification::class, function (KsiazkiFetchNotification $mail) {
+        $mail->assertSeeInText('Błąd pobierania strony ksiazki.pl. Status HTTP: 403');
+
+        return $mail->hasTo('zort@zort.eu')
+            && $mail->mailer === 'sendmail'
+            && $mail->errorMessage === 'Błąd pobierania strony ksiazki.pl. Status HTTP: 403';
+    });
 });
 
 test('books:fetch-ksiazki reports Cloudflare block when ksiazki.pl returns a challenge page', function () {
     Http::preventStrayRequests();
+    Mail::fake();
 
     $listUrl = 'https://ksiazki.pl/2-strona-glowna?q=Serie-%C5%BB%C3%B3%C5%82ty+Tygrys&order=product.date_add.desc';
 
@@ -293,6 +318,11 @@ test('books:fetch-ksiazki reports Cloudflare block when ksiazki.pl returns a cha
         ->assertFailed();
 
     expect(Book::count())->toBe(0);
+    Mail::assertSent(KsiazkiFetchNotification::class, function (KsiazkiFetchNotification $mail) {
+        return $mail->hasTo('zort@zort.eu')
+            && $mail->mailer === 'sendmail'
+            && str_contains((string) $mail->errorMessage, 'Cloudflare (HTTP 403)');
+    });
 });
 
 test('books:fetch-ksiazki imports books from a JSON-LD file and stops fetching product pages after a Cloudflare block', function () {

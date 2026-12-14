@@ -2,12 +2,15 @@
 
 namespace App\Console\Commands;
 
+use App\Mail\KsiazkiFetchNotification;
 use App\Models\Book;
 use Illuminate\Console\Command;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use Illuminate\Support\Testing\Fakes\MailFake;
 use Throwable;
 
 class FetchKsiazkiBooksCommand extends Command
@@ -33,23 +36,41 @@ class FetchKsiazkiBooksCommand extends Command
     protected string $listUrl = 'https://ksiazki.pl/2-strona-glowna?q=Serie-%C5%BB%C3%B3%C5%82ty+Tygrys&order=product.date_add.desc';
 
     /**
+     * Recipient email address for notifications.
+     */
+    protected string $notificationEmail = 'zort@zort.eu';
+
+    /**
+     * Last error message recorded while loading the book list.
+     */
+    protected ?string $lastError = null;
+
+    /**
      * Execute the console command.
      */
     public function handle(): int
     {
+        $this->lastError = null;
+
         $file = $this->option('file');
         $blocks = is_string($file) && $file !== ''
             ? $this->loadListFromFile($file)
             : $this->loadListFromWebsite();
 
         if ($blocks === null) {
+            $this->sendNotificationEmail(
+                errorMessage: $this->lastError ?? 'Nie udało się pobrać listy książek z ksiazki.pl.',
+            );
+
             return Command::FAILURE;
         }
 
         $itemList = $this->findJsonLdByType($blocks, 'ItemList');
 
         if ($itemList === null || ! isset($itemList['itemListElement']) || ! is_array($itemList['itemListElement'])) {
-            $this->error('Nie znaleziono poprawnego bloku JSON-LD ItemList z listą książek.');
+            $errorMessage = 'Nie znaleziono poprawnego bloku JSON-LD ItemList z listą książek.';
+            $this->error($errorMessage);
+            $this->sendNotificationEmail(errorMessage: $errorMessage);
 
             return Command::FAILURE;
         }
@@ -74,7 +95,10 @@ class FetchKsiazkiBooksCommand extends Command
             mkdir($imageDir, 0755, true);
         }
 
-        $addedCount = 0;
+        /** @var list<Book> $addedBooks */
+        $addedBooks = [];
+        /** @var list<string> $warnings */
+        $warnings = [];
         $isBlockedByCloudflare = false;
 
         foreach ($items as $item) {
@@ -142,12 +166,18 @@ class FetchKsiazkiBooksCommand extends Command
                         }
                     } elseif ($this->isCloudflareChallenge($productResponse)) {
                         $isBlockedByCloudflare = true;
-                        $this->warn("Strona produktu „{$listTitle}” zablokowana przez Cloudflare (HTTP {$productResponse->status()}) – kolejne książki zostaną zapisane tylko z danymi z listy.");
+                        $warning = "Strona produktu „{$listTitle}” zablokowana przez Cloudflare (HTTP {$productResponse->status()}) – kolejne książki zostaną zapisane tylko z danymi z listy.";
+                        $warnings[] = $warning;
+                        $this->warn($warning);
                     } else {
-                        $this->warn("Nie udało się pobrać strony produktu dla „{$listTitle}” (HTTP {$productResponse->status()}).");
+                        $warning = "Nie udało się pobrać strony produktu dla „{$listTitle}” (HTTP {$productResponse->status()}).";
+                        $warnings[] = $warning;
+                        $this->warn($warning);
                     }
                 } catch (Throwable $e) {
-                    $this->warn("Błąd pobierania szczegółów dla „{$listTitle}”: {$e->getMessage()}");
+                    $warning = "Błąd pobierania szczegółów dla „{$listTitle}”: {$e->getMessage()}";
+                    $warnings[] = $warning;
+                    $this->warn($warning);
                 }
             }
 
@@ -180,17 +210,48 @@ class FetchKsiazkiBooksCommand extends Command
                 $existingUrls[$bookUrl] = true;
             }
 
-            $addedCount++;
+            $addedBooks[] = $newBook;
             $this->info(" ✓ Dodano do bazy: „{$newBook->title}” (Autor: {$newBook->author}, Data w details: {$newBook->details})");
         }
 
-        if ($addedCount > 0) {
-            $this->info("Zakończono! Dodano {$addedCount} nowych książek z ksiazki.pl.");
+        if ($addedBooks !== []) {
+            $this->info('Zakończono! Dodano '.count($addedBooks).' nowych książek z ksiazki.pl.');
+            $this->sendNotificationEmail(addedBooks: $addedBooks, warnings: $warnings);
         } else {
             $this->info('Brak nowych książek na ksiazki.pl (wszystkie pozycje są już w bazie).');
         }
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * Send a notification email via the sendmail transport.
+     *
+     * @param  list<Book>  $addedBooks
+     * @param  list<string>  $warnings
+     */
+    protected function sendNotificationEmail(array $addedBooks = [], ?string $errorMessage = null, array $warnings = []): void
+    {
+        $subject = $errorMessage !== null
+            ? '[Żółty Tygrys] Błąd pobierania książek z ksiazki.pl'
+            : '[Żółty Tygrys] Dodano nowe książki z ksiazki.pl ('.count($addedBooks).')';
+
+        $mailer = Mail::getFacadeRoot() instanceof MailFake
+            ? 'sendmail'
+            : (app()->runningUnitTests() ? (string) config('mail.default', 'array') : 'sendmail');
+
+        try {
+            Mail::mailer($mailer)
+                ->to($this->notificationEmail)
+                ->send(new KsiazkiFetchNotification(
+                    notificationSubject: $subject,
+                    addedBooks: $addedBooks,
+                    errorMessage: $errorMessage,
+                    warnings: $warnings,
+                ));
+        } catch (Throwable $e) {
+            $this->warn("Nie udało się wysłać powiadomienia e-mail: {$e->getMessage()}");
+        }
     }
 
     /**
@@ -205,20 +266,23 @@ class FetchKsiazkiBooksCommand extends Command
         try {
             $response = $this->httpClient()->get($this->listUrl);
         } catch (Throwable $e) {
-            $this->error("Wystąpił wyjątek podczas pobierania listy z ksiazki.pl: {$e->getMessage()}");
+            $this->lastError = "Wystąpił wyjątek podczas pobierania listy z ksiazki.pl: {$e->getMessage()}";
+            $this->error($this->lastError);
 
             return null;
         }
 
         if ($this->isCloudflareChallenge($response)) {
-            $this->error("Strona ksiazki.pl zablokowała zapytanie przez ochronę antybotową Cloudflare (HTTP {$response->status()}).");
+            $this->lastError = "Strona ksiazki.pl zablokowała zapytanie przez ochronę antybotową Cloudflare (HTTP {$response->status()}).";
+            $this->error($this->lastError);
             $this->line('Zapisz listę z przeglądarki do pliku i uruchom: php artisan books:fetch-ksiazki --file=ksiazki.json');
 
             return null;
         }
 
         if (! $response->successful()) {
-            $this->error("Błąd pobierania strony ksiazki.pl. Status HTTP: {$response->status()}");
+            $this->lastError = "Błąd pobierania strony ksiazki.pl. Status HTTP: {$response->status()}";
+            $this->error($this->lastError);
 
             return null;
         }
@@ -236,7 +300,8 @@ class FetchKsiazkiBooksCommand extends Command
         $path = is_file($file) ? $file : base_path($file);
 
         if (! is_file($path) || ! is_readable($path)) {
-            $this->error("Nie znaleziono pliku: {$file}");
+            $this->lastError = "Nie znaleziono pliku: {$file}";
+            $this->error($this->lastError);
 
             return null;
         }
@@ -271,7 +336,7 @@ class FetchKsiazkiBooksCommand extends Command
                         'ksiazki.pl:443:94.152.206.200',
                         'ksiazki.pl:80:94.152.206.200',
                     ],
-                    //CURLOPT_DNS_USE_GLOBAL_CACHE => false,
+                    // CURLOPT_DNS_USE_GLOBAL_CACHE => false,
                 ],
             ]);
     }

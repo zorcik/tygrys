@@ -8,4 +8,5 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Schedule::command('books:fetch-rss')->hourly();
+Schedule::command('books:fetch-rss')->hourly()->withoutOverlapping();
+Schedule::command('books:fetch-ksiazki')->hourly()->withoutOverlapping();

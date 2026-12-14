@@ -115,6 +115,7 @@ Aplikacja będzie dostępna pod adresem: **http://localhost:8000/**
 |---|---|
 | `php artisan books:enrich` | Skanuje wszystkie pliki `payload*.json`, pobiera okładki do katalogu `public/images/books/` oraz aktualizuje opisy i linki. |
 | `php artisan books:fetch-rss` | Odpytuje feed RSS wydawnictwa Bellona (`https://www.bellona.pl/seria/tygrys/feed/`) i automatycznie dodaje nowe tomy do bazy. |
+| `php artisan books:fetch-ksiazki` | Parsuje JSON-LD ze strony `ksiazki.pl` (seria Żółty Tygrys) i automatycznie dodaje brakujące tomy wraz z okładką i opisem. |
 | `php artisan schedule:list` | Wyświetla listę zaplanowanych zadań w harmonogramie CRON. |
 | `php artisan schedule:work` | Uruchamia lokalnego workera harmonogramu wykonującego zadania w tle. |
 | `php artisan test` | Uruchamia zestaw testów jednostkowych i funkcjonalnych Pest. |
@@ -130,7 +131,7 @@ W środowisku produkcyjnym (np. Linux) wystarczy dodać do tabeli zadań cron (`
 * * * * * cd /sciezka/do/aplikacji && php artisan schedule:run >> /dev/null 2>&1
 ```
 
-Laravel automatycznie uruchomi zadanie `books:fetch-rss` co godzinę zgodnie z regułą zdefiniowaną w pliku `routes/console.php`.
+Laravel automatycznie uruchomi zadania `books:fetch-rss` oraz `books:fetch-ksiazki` co godzinę zgodnie z regułami zdefiniowanymi w pliku `routes/console.php`.
 
 ---
 

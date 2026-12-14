@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Book;
 use Illuminate\Console\Command;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Throwable;
@@ -16,7 +17,8 @@ class FetchKsiazkiBooksCommand extends Command
      *
      * @var string
      */
-    protected $signature = 'books:fetch-ksiazki';
+    protected $signature = 'books:fetch-ksiazki
+                            {--file= : Ścieżka do pliku z listą książek (JSON-LD ItemList lub zapisany HTML) zamiast pobierania ze strony}';
 
     /**
      * The console command description.
@@ -35,26 +37,19 @@ class FetchKsiazkiBooksCommand extends Command
      */
     public function handle(): int
     {
-        $this->info("Pobieranie listy książek z ksiazki.pl: {$this->listUrl}");
+        $file = $this->option('file');
+        $blocks = is_string($file) && $file !== ''
+            ? $this->loadListFromFile($file)
+            : $this->loadListFromWebsite();
 
-        try {
-            $response = $this->httpClient()->get($this->listUrl);
-
-            if (! $response->successful()) {
-                $this->error("Błąd pobierania strony ksiazki.pl. Status HTTP: {$response->status()}");
-
-                return Command::FAILURE;
-            }
-        } catch (Throwable $e) {
-            $this->error("Wystąpił wyjątek podczas pobierania listy z ksiazki.pl: {$e->getMessage()}");
-
+        if ($blocks === null) {
             return Command::FAILURE;
         }
 
-        $itemList = $this->findJsonLdByType($this->extractJsonLdBlocks($response->body()), 'ItemList');
+        $itemList = $this->findJsonLdByType($blocks, 'ItemList');
 
         if ($itemList === null || ! isset($itemList['itemListElement']) || ! is_array($itemList['itemListElement'])) {
-            $this->error('Nie znaleziono poprawnego bloku JSON-LD ItemList na stronie ksiazki.pl.');
+            $this->error('Nie znaleziono poprawnego bloku JSON-LD ItemList z listą książek.');
 
             return Command::FAILURE;
         }
@@ -80,6 +75,7 @@ class FetchKsiazkiBooksCommand extends Command
         }
 
         $addedCount = 0;
+        $isBlockedByCloudflare = false;
 
         foreach ($items as $item) {
             if (! is_array($item)) {
@@ -109,7 +105,7 @@ class FetchKsiazkiBooksCommand extends Command
             $imagePath = null;
             $sku = null;
 
-            if ($itemUrl !== '') {
+            if ($itemUrl !== '' && ! $isBlockedByCloudflare) {
                 try {
                     $productResponse = $this->httpClient()->get($itemUrl);
 
@@ -144,6 +140,9 @@ class FetchKsiazkiBooksCommand extends Command
                         } else {
                             $author = $this->extractAuthor([], $productHtml);
                         }
+                    } elseif ($this->isCloudflareChallenge($productResponse)) {
+                        $isBlockedByCloudflare = true;
+                        $this->warn("Strona produktu „{$listTitle}” zablokowana przez Cloudflare (HTTP {$productResponse->status()}) – kolejne książki zostaną zapisane tylko z danymi z listy.");
                     } else {
                         $this->warn("Nie udało się pobrać strony produktu dla „{$listTitle}” (HTTP {$productResponse->status()}).");
                     }
@@ -195,6 +194,65 @@ class FetchKsiazkiBooksCommand extends Command
     }
 
     /**
+     * Load JSON-LD blocks from the ksiazki.pl listing page.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    protected function loadListFromWebsite(): ?array
+    {
+        $this->info("Pobieranie listy książek z ksiazki.pl: {$this->listUrl}");
+
+        try {
+            $response = $this->httpClient()->get($this->listUrl);
+        } catch (Throwable $e) {
+            $this->error("Wystąpił wyjątek podczas pobierania listy z ksiazki.pl: {$e->getMessage()}");
+
+            return null;
+        }
+
+        if ($this->isCloudflareChallenge($response)) {
+            $this->error("Strona ksiazki.pl zablokowała zapytanie przez ochronę antybotową Cloudflare (HTTP {$response->status()}).");
+            $this->line('Zapisz listę z przeglądarki do pliku i uruchom: php artisan books:fetch-ksiazki --file=ksiazki.json');
+
+            return null;
+        }
+
+        if (! $response->successful()) {
+            $this->error("Błąd pobierania strony ksiazki.pl. Status HTTP: {$response->status()}");
+
+            return null;
+        }
+
+        return $this->extractJsonLdBlocks($response->body());
+    }
+
+    /**
+     * Load JSON-LD blocks from a local file containing raw JSON-LD or saved HTML.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    protected function loadListFromFile(string $file): ?array
+    {
+        $path = is_file($file) ? $file : base_path($file);
+
+        if (! is_file($path) || ! is_readable($path)) {
+            $this->error("Nie znaleziono pliku: {$file}");
+
+            return null;
+        }
+
+        $this->info("Wczytywanie listy książek z pliku: {$path}");
+
+        $content = (string) file_get_contents($path);
+        $content = (string) preg_replace('/^\xEF\xBB\xBF/', '', $content);
+        $decoded = json_decode($content, true);
+
+        return is_array($decoded)
+            ? $this->flattenJsonLd($decoded)
+            : $this->extractJsonLdBlocks($content);
+    }
+
+    /**
      * Build a pre-configured HTTP client for ksiazki.pl requests.
      */
     protected function httpClient(): PendingRequest
@@ -206,7 +264,36 @@ class FetchKsiazkiBooksCommand extends Command
             ->withHeaders([
                 'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language' => 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
+            ])
+            ->withOptions([
+                'curl' => [
+                    CURLOPT_RESOLVE => [
+                        'ksiazki.pl:443:94.152.206.200',
+                        'ksiazki.pl:80:94.152.206.200',
+                    ],
+                    //CURLOPT_DNS_USE_GLOBAL_CACHE => false,
+                ],
             ]);
+    }
+
+    /**
+     * Determine whether the response is a Cloudflare bot-protection block.
+     */
+    protected function isCloudflareChallenge(Response $response): bool
+    {
+        if (! in_array($response->status(), [403, 429, 503], true)) {
+            return false;
+        }
+
+        if (strtolower($response->header('cf-mitigated')) === 'challenge') {
+            return true;
+        }
+
+        $body = $response->body();
+
+        return str_contains($body, '/cdn-cgi/challenge-platform/')
+            || str_contains($body, 'cf-chl-')
+            || str_contains($body, '<title>Just a moment...</title>');
     }
 
     /**
@@ -240,24 +327,25 @@ class FetchKsiazkiBooksCommand extends Command
                 continue;
             }
 
-            if (isset($decoded['@graph']) && is_array($decoded['@graph'])) {
-                foreach ($decoded['@graph'] as $node) {
-                    if (is_array($node)) {
-                        $blocks[] = $node;
-                    }
-                }
-            } elseif (array_is_list($decoded)) {
-                foreach ($decoded as $node) {
-                    if (is_array($node)) {
-                        $blocks[] = $node;
-                    }
-                }
-            } else {
-                $blocks[] = $decoded;
-            }
+            array_push($blocks, ...$this->flattenJsonLd($decoded));
         }
 
         return $blocks;
+    }
+
+    /**
+     * Flatten a decoded JSON-LD document (single node, list or @graph) into a list of nodes.
+     *
+     * @param  array<mixed>  $decoded
+     * @return list<array<string, mixed>>
+     */
+    protected function flattenJsonLd(array $decoded): array
+    {
+        $nodes = isset($decoded['@graph']) && is_array($decoded['@graph'])
+            ? $decoded['@graph']
+            : (array_is_list($decoded) ? $decoded : [$decoded]);
+
+        return array_values(array_filter($nodes, 'is_array'));
     }
 
     /**

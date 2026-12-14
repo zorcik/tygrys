@@ -39,7 +39,7 @@ const localStats = ref<BookStats>({ ...props.stats });
 // Search & Filter state
 const searchQuery = ref('');
 const activeFilter = ref<'all' | 'purchased' | 'unpurchased' | 'with_image'>('all');
-const sortBy = ref<'id' | 'title' | 'author'>('id');
+const sortBy = ref<'id' | 'title' | 'author' | 'created_at_desc' | 'created_at_asc'>('id');
 
 // Track expanded descriptions
 const expandedDescriptions = ref<Record<number, boolean>>({});
@@ -81,6 +81,17 @@ const filteredBooks = computed(() => {
         }
         if (sortBy.value === 'author') {
             return a.author.localeCompare(b.author, 'pl');
+        }
+        if (sortBy.value === 'created_at_desc' || sortBy.value === 'created_at_asc') {
+            const timeA = a.created_at ? Date.parse(a.created_at) || 0 : 0;
+            const timeB = b.created_at ? Date.parse(b.created_at) || 0 : 0;
+            const diff = sortBy.value === 'created_at_desc' ? timeB - timeA : timeA - timeB;
+
+            if (diff !== 0) {
+                return diff;
+            }
+
+            return sortBy.value === 'created_at_desc' ? b.id - a.id : a.id - b.id;
         }
         return a.id - b.id;
     });
@@ -352,6 +363,8 @@ const submitAddBook = () => {
                             class="appearance-none rounded-xl border border-slate-200 bg-white py-2 pr-8 pl-3 text-xs font-medium text-slate-700 shadow-xs focus:border-amber-500 focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
                         >
                             <option value="id">Kolejność w spisie</option>
+                            <option value="created_at_desc">Data dodania (najnowsze)</option>
+                            <option value="created_at_asc">Data dodania (najstarsze)</option>
                             <option value="title">Tytuł (A-Z)</option>
                             <option value="author">Autor (A-Z)</option>
                         </select>
